@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.12.0 — 2026-12-10
+
+**The panel no longer grows in memory.** It read Claude's accessibility tree through .NET's UI
+Automation wrapper (`System.Windows.Automation`), and that wrapper leaks native memory on every
+query. A panel left running reached 1.4 GB after a day on one PC and 1.5 GB in four hours on
+another. Measured in isolation, 1500 rounds of the panel's own query pattern grew a process from
+71 to 181 MB, linearly, even with a full garbage collection every round.
+
+- The panel now talks to Windows' own UI Automation interface (`IUIAutomation`, COM) through a
+  small C# layer, `CkUia`. The same 1500 rounds through it stayed flat at 66–68 MB.
+- Same queries as before: the composers by name, the panes and buttons with their names and
+  rectangles fetched in one batch, the hit-test that checks nothing covers a composer, focus,
+  and reading the composer's text back. Nothing changes in `buttons.json`.
+- An element that goes away between the search that found it and the read of its name and
+  rectangle (Claude's tree changes while a reply renders) is left out, as .NET's wrapper did,
+  instead of ending that pass without panes. Measured live: 3 to 16 passes in 1000.
+- Every interface method the panel calls is tested against a WPF window in a process of its own,
+  and a test fails if the .NET wrapper is ever loaded again.
+- Tests: 721 panel (27 new), 129 installer, 100 engine.
+
 ## 1.11.8 — 2026-11-05
 
 **The panel logs how it stops.** On 2026-11-03 it stopped at 13:55 with nothing in its log and

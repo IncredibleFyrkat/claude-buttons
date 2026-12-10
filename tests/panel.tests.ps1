@@ -1413,8 +1413,7 @@ Check 'palette: the retry is licensed by Wait-EnterSwallowed, not by the compose
 function New-FocusStub {
     $s = New-Object psobject -Property @{ Asked = 0 }
     $s | Add-Member ScriptMethod SetFocus { $this.Asked++ }
-    $s | Add-Member NoteProperty Current ([pscustomobject]@{
-        BoundingRectangle = [pscustomobject]@{ X = -999999.0; Y = -999999.0; Width = 1.0; Height = 1.0 } })
+    $s | Add-Member ScriptMethod CurrentRect { [pscustomobject]@{ X = -999999.0; Y = -999999.0; Width = 1.0; Height = 1.0 } }
     $s
 }
 $fs = New-FocusStub
@@ -1446,7 +1445,7 @@ Check 'first click: the send path asks for focus rather than only watching for i
 # being fixed, restored with a green suite.
 $wcfBody = [regex]::Match($srcText, '(?s)function Wait-ComposerFocus.*?\r?\n\}').Value
 $reaskIdx = $wcfBody.IndexOf('$composerEl.SetFocus()')
-$pollIdx  = $wcfBody.IndexOf('AutomationElement]::FocusedElement')
+$pollIdx  = $wcfBody.IndexOf('[CkUia]::Focused()')
 Check 'first click: the re-ask has its own try, ahead of the observation that can throw' `
     (($reaskIdx -gt 0) -and ($pollIdx -gt $reaskIdx) -and
      ($wcfBody.Substring($reaskIdx, $pollIdx - $reaskIdx) -match 'try \{'))
@@ -3248,8 +3247,8 @@ Check '...and Anchored also requires the composer to be on top at its own centre
 $hitNode = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-ComposerOnTop' }, $true)
 $hitText = if ($hitNode) { $hitNode.Body.Extent.Text } else { '' }
 Check 'Test-ComposerOnTop hit-tests the point and walks up to the composer' `
-    (($hitText -match 'AutomationElement\]::FromPoint') -and ($hitText -match 'Automation\]::Compare\(\$hit, \$el\)') -and ($hitText -match 'GetParent\(\$hit\)'))
-Check '...counts only CLAUDE''s own UI as covering it - not other apps, not the panel itself' ($hitText -match 'ProcessId -ne \[uint32\]\$script:targetPid\) \{ return \$true \}')
+    (($hitText -match '\[CkUia\]::FromPoint\(\[int\]\$x, \[int\]\$y\)') -and ($hitText -match '\[CkUia\]::Same\(\$hit, \$el\)') -and ($hitText -match '\$hit = \$hit\.Parent\(\)'))
+Check '...counts only CLAUDE''s own UI as covering it - not other apps, not the panel itself' ($hitText -match 'CurrentProcessId\(\) -ne \[uint32\]\$script:targetPid\) \{ return \$true \}')
 Check '...and fails OPEN on an exception (hiding everything is the outage)' ($hitText -match 'catch \{ return \$true \}')
 Check '...and returns false when the hit is something else' ($hitText -match 'return \$false')
 Check '...and the left side bar anchor (RowL) takes the measured in-box edge' `
@@ -3380,14 +3379,17 @@ Check 'the type warning is marked sent only after a CONFIRMED write' `
 $gcNode = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-Composers' }, $true)
 $gcText = if ($gcNode) { $gcNode.Body.Extent.Text } else { '' }
 Check 'Get-Composers was found' ([bool]$gcNode)
-Check 'Get-Composers does not put a ControlType into its UIA query' ($gcText -notmatch 'ControlTypeProperty')
+Check 'Get-Composers does not put a ControlType into its UIA query' (($gcText -notmatch 'ControlTypeProperty') -and ($gcText -notmatch 'FindCached'))
 Check 'Get-Composers filters the type through Test-ComposerTypeAllowed' ($gcText -match 'Test-ComposerTypeAllowed')
 # Absence of a ControlType is not enough: a TrueCondition or an unrelated property would pass
-# that check while docking to arbitrary nodes. Pin the positive shape - a NameProperty condition
-# built from the knob, and that SAME variable handed to FindAll.
-Check 'Get-Composers builds its condition from NameProperty and the uiaComposerName knob' `
-    ($gcText -match '\$nameC\s*=\s*New-Object System\.Windows\.Automation\.PropertyCondition\(\[System\.Windows\.Automation\.AutomationElement\]::NameProperty,\s*\$script:uiaComposerName\)')
-Check '...and passes exactly that condition to FindAll' ($gcText -match '\$root\.FindAll\(\[System\.Windows\.Automation\.TreeScope\]::Descendants,\s*\$nameC\)')
+# that check while docking to arbitrary nodes. Pin the positive shape - a Name query built from
+# the knob - and, in CkUia, that FindByName's ONE condition is on the Name property alone.
+Check 'Get-Composers queries by Name, from the uiaComposerName knob' `
+    ($gcText -match '\$els = \[CkUia\]::FindByName\(\$root, \$script:uiaComposerName\)')
+$fbnBody = [regex]::Match($srcText, '(?s)public static UiaEl\[\] FindByName\(.*?\r?\n    \}').Value
+Check '...and FindByName''s only condition is the Name property' `
+    (($fbnBody -match 'c = A\.CreatePropertyCondition\(NameProp, name\);') -and
+     ([regex]::Matches($fbnBody, 'CreatePropertyCondition').Count -eq 1) -and ($fbnBody -notmatch 'ControlTypeProp'))
 # Height floor: the Edit measured 23 px tall on a second machine. A floor at or above that hides
 # the strips there, on someone else's desk, with the same silent symptom.
 $floorM = [regex]::Match($gcText, '\$b\.Height\s+-lt\s+(\d+)')
@@ -3656,6 +3658,138 @@ Check 'closing logs why (the menu, or the reason Windows gave) and clears the ma
 Check '...and Close panel in the menu names itself as the reason' ($srcText -match [regex]::Escape("`$miClose.add_Click({ `$script:exitReason = 'Close panel chosen in the menu'; `$form.Close() })"))
 Check 'the crash log also covers background-thread exceptions and Windows ending the session' `
     (($srcText -match 'AppDomain\.CurrentDomain\.UnhandledException \+=') -and ($srcText -match 'SystemEvents\.SessionEnding \+='))
+
+# --- Native UI Automation (1.12.0) ---
+# The .NET wrapper (System.Windows.Automation) leaked native memory on every query of Claude's
+# accessibility tree: 1.4 GB after a day on one PC, 1.5 GB in four hours on another. Measured in
+# isolation, 1500 rounds of the panel's own query pattern grew a process 71 -> 181 MB through the
+# wrapper and stayed at 66-68 MB through IUIAutomation. The panel now talks to IUIAutomation
+# itself, through CkUia, so the wrapper must not come back - and since CkUia declares the COM
+# vtables by hand, every slot it calls is exercised below against a real UIA provider.
+$uiaCodeOnly = (($srcText -split "\r?\n") | Where-Object { $_ -notmatch '^\s*(#|//)' }) -join "`n"
+Check 'the panel no longer loads the .NET UI Automation wrapper' `
+    (($uiaCodeOnly -notmatch 'UIAutomation(Client|Types)(?!\.h)') -and ($uiaCodeOnly -notmatch 'System\.Windows\.Automation'))
+# ...however the name is written: every assembly an Add-Type loads, read from the parsed command
+# (quoted, unquoted, in a list), not from one spelling of it.
+$uiaLoads = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Add-Type' }, $true) | ForEach-Object {
+    $els = $_.CommandElements
+    for ($i = 1; $i -lt $els.Count; $i++) {
+        if ($els[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and
+            $els[$i].ParameterName -match '^(AssemblyName|ReferencedAssemblies|Path|LiteralPath)$') {
+            if ($els[$i].Argument) { $els[$i].Argument.Extent.Text } elseif ($i + 1 -lt $els.Count) { $els[$i + 1].Extent.Text }
+        }
+    }
+})
+Check "...and no Add-Type in it names a UI Automation assembly, however quoted ($($uiaLoads.Count) assembly arguments read)" `
+    (($uiaLoads.Count -ge 3) -and (@($uiaLoads | Where-Object { $_ -match 'UIAutomation' }).Count -eq 0))
+$uiaBlock = [regex]::Match($srcText, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?public static class CkUia.*?)\r?\n'@")
+Check 'the CkUia C# block was located' ($uiaBlock.Success)
+if ($uiaBlock.Success -and -not ('CkUia' -as [type])) { Add-Type -TypeDefinition $uiaBlock.Groups[1].Value }
+if ('CkUia' -as [type]) {
+    Check 'control type ids map to the names uiaComposerType is written in' `
+        (([CkUia]::ControlTypeName(50000) -eq 'ControlType.Button') -and ([CkUia]::ControlTypeName(50004) -eq 'ControlType.Edit') -and
+         ([CkUia]::ControlTypeName(50026) -eq 'ControlType.Group') -and ([CkUia]::ControlTypeName(50033) -eq 'ControlType.Pane') -and
+         ([CkUia]::ControlTypeName(50040) -eq 'ControlType.AppBar') -and ([CkUia]::ControlTypeName(50041) -eq 'ControlType.50041') -and
+         ([CkUia]::ControlTypeName(49999) -eq 'ControlType.49999'))
+
+    # A WPF window in a process of its own: WPF has a full UIA provider (TextPattern included), and
+    # the panel only ever queries another process, so this is the same path it takes to Claude.
+    # Top-most so the hit-test at its centre cannot land on whatever else is on screen.
+    $uiaHostPs = Join-Path ([IO.Path]::GetTempPath()) ('cb-uia-host-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $uiaTitle = 'cb-uia-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    Set-Content -LiteralPath $uiaHostPs -Encoding UTF8 -Value @'
+param([string]$Title)
+Add-Type -AssemblyName PresentationFramework
+$w = New-Object System.Windows.Window
+$w.Title = $Title; $w.Width = 420; $w.Height = 200; $w.Left = 60; $w.Top = 60; $w.Topmost = $true; $w.ShowActivated = $false
+$sp = New-Object System.Windows.Controls.StackPanel
+$tb = New-Object System.Windows.Controls.TextBox; $tb.Text = 'wpf hello'
+$z = New-Object System.Windows.Controls.TextBox; $z.Width = 0; $z.Height = 0
+[System.Windows.Automation.AutomationProperties]::SetName($z, 'Zero box')
+[System.Windows.Automation.AutomationProperties]::SetName($tb, 'Prompt')
+$bt = New-Object System.Windows.Controls.Button; $bt.Content = 'Probe button'
+[void]$sp.Children.Add($tb); [void]$sp.Children.Add($bt); [void]$sp.Children.Add($z); $w.Content = $sp
+$t = New-Object System.Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromSeconds(60); $t.add_Tick({ $w.Close() }); $t.Start()
+[void]$w.ShowDialog()
+'@
+    if (-not ('CbTestFindWin' -as [type])) {
+        Add-Type 'using System; using System.Runtime.InteropServices; public static class CbTestFindWin { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t); }'
+    }
+    $uiaHost = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$uiaHostPs`"", '-Title', $uiaTitle -PassThru -WindowStyle Hidden
+    try {
+        $uiaH = [IntPtr]::Zero; $uiaDl = (Get-Date).AddSeconds(20)
+        while ($uiaH -eq [IntPtr]::Zero -and (Get-Date) -lt $uiaDl) { Start-Sleep -Milliseconds 150; $uiaH = [CbTestFindWin]::FindWindow([NullString]::Value, $uiaTitle) }
+        Check 'the UIA probe window (another process) is up' ($uiaH -ne [IntPtr]::Zero)
+        $uRoot = [CkUia]::FromHandle($uiaH)
+        Check 'FromHandle gives its root, and CurrentProcessId names that process' ($uRoot -and $uRoot.CurrentProcessId() -eq $uiaHost.Id)
+        $uRootR = $uRoot.CurrentRect()
+        Check '...and CurrentRect is the window''s rectangle' ($uRootR.Width -gt 300 -and $uRootR.Height -gt 100)
+        $uPrompts = @([CkUia]::FindByName($uRoot, 'Prompt'))
+        Check 'FindByName finds the one element of that name, with its type and rectangle' `
+            ($uPrompts.Count -eq 1 -and $uPrompts[0].ControlType -eq 'ControlType.Edit' -and $uPrompts[0].Name -eq 'Prompt' -and $uPrompts[0].Rect.Width -gt 100)
+        Check '...and nothing for a name that is not there' (@([CkUia]::FindByName($uRoot, 'no such name ' + $uiaTitle)).Count -eq 0)
+        $uPrompt = $uPrompts[0]
+        Check 'ReadText reads the element''s text through its TextPattern' ($uPrompt.ReadText() -eq 'wpf hello')
+        $uFirst = $uRoot.FindFirstText()
+        Check 'FindFirstText finds the descendant that offers a TextPattern' ($uFirst -and $uFirst.ReadText() -eq 'wpf hello')
+        $uBtns = @([CkUia]::FindCached($uRoot, [CkUia]::Button))
+        $uProbe = @($uBtns | Where-Object { $_.Name -eq 'Probe button' })
+        Check 'FindCached returns the buttons with their cached names and rectangles' `
+            ($uProbe.Count -eq 1 -and $uProbe[0].Rect.Width -gt 20 -and $uProbe[0].Rect.Height -gt 5 -and $uProbe[0].ControlType -eq 'ControlType.Button')
+        $uEdits = @([CkUia]::FindCached($uRoot, [CkUia]::Edit) | Where-Object { $_.Name -eq 'Prompt' })
+        Check '...for any control type asked for' ($uEdits.Count -eq 1 -and $uEdits[0].ControlType -eq 'ControlType.Edit')
+
+        # An element that goes away between the walk and the read of its properties
+        # (UIA_E_ELEMENTNOTAVAILABLE, seen live in 3-16 of 1000 passes while Claude renders) is
+        # left out and counted - the rest of the result stands, and the pass keeps its panes.
+        $uAllBtns = @([CkUia]::FindCached($uRoot, [CkUia]::Button)).Count
+        $s0 = [CkUia]::SkippedElements
+        [CkUia]::InjectReadFailures = 1
+        $uSkip = @([CkUia]::FindCached($uRoot, [CkUia]::Button))
+        Check 'FindCached leaves out an element that went away, keeps the rest, and counts it' `
+            ($uAllBtns -ge 2 -and $uSkip.Count -eq ($uAllBtns - 1) -and ([CkUia]::SkippedElements - $s0) -eq 1 -and [CkUia]::InjectReadFailures -eq 0)
+        $s0 = [CkUia]::SkippedElements
+        [CkUia]::InjectReadFailures = 1
+        $uSkipN = @([CkUia]::FindByName($uRoot, 'Prompt'))
+        Check '...and so does FindByName' ($uSkipN.Count -eq 0 -and ([CkUia]::SkippedElements - $s0) -eq 1 -and [CkUia]::InjectReadFailures -eq 0)
+        [CkUia]::InjectReadFailures = 0
+        Check '...and with nothing going away, nothing is left out' (@([CkUia]::FindCached($uRoot, [CkUia]::Button)).Count -eq $uAllBtns)
+        # Null, not '': Get-ComposerText treats null as "unknown" and '' as "empty", and the send
+        # path must never read an unreadable composer as an empty one.
+        Check 'ReadText of an element without a TextPattern is null (unknown), never empty' ($null -eq $uProbe[0].ReadText())
+        # The shipped Get-ComposerText, loaded under another name (the send-path tests above stub
+        # Get-ComposerText itself): its own pattern first, then the first descendant that has one.
+        $gctNode = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ComposerText' }, $true)
+        if ($gctNode) { Invoke-Expression ($gctNode.Extent.Text -replace '^function Get-ComposerText', 'function Get-ComposerTextShipped') }
+        Check 'Get-ComposerText reads a composer''s own text' ($gctNode -and (Get-ComposerTextShipped $uPrompt) -eq 'wpf hello')
+        Check '...falls back to the first descendant with a TextPattern' ((Get-ComposerTextShipped $uRoot) -eq 'wpf hello')
+        Check '...and says null, not empty, when there is nothing to read' ($null -eq (Get-ComposerTextShipped $uProbe[0]))
+        Check 'Same tells the same element from a different one' ([CkUia]::Same($uPrompt, $uEdits[0]) -and -not [CkUia]::Same($uPrompt, $uProbe[0]) -and -not [CkUia]::Same($null, $uPrompt))
+        $uR = $uPrompt.CurrentRect()
+        $uHit = [CkUia]::FromPoint([int]($uR.X + $uR.Width / 2), [int]($uR.Y + $uR.Height / 2))
+        $uReach = $false; $uX = $uHit
+        for ($i = 0; $uX -and $i -lt 12; $i++) { if ([CkUia]::Same($uX, $uPrompt)) { $uReach = $true; break }; $uX = $uX.Parent() }
+        Check 'FromPoint at its centre, walked up through Parent, reaches the element' ($uReach)
+        $uTop = $uRoot; for ($i = 0; $uTop -and $i -lt 6; $i++) { $uTop = $uTop.Parent() }
+        Check 'Parent ends at the top of the tree with null' ($null -eq $uTop)
+        $uPrompt.SetFocus()
+        $uFocused = $false; $uDl = (Get-Date).AddSeconds(3)
+        while (-not $uFocused -and (Get-Date) -lt $uDl) { Start-Sleep -Milliseconds 50; $uFocused = [CkUia]::Same([CkUia]::Focused(), $uPrompt) }
+        Check 'SetFocus moves focus there, and Focused reports it' ($uFocused)
+        Check 'Wait-ComposerFocus sees focus landed in a real element' (Wait-ComposerFocus $uPrompt 1500)
+        # A focused element with no size: the rectangle test cannot place it, so only the identity
+        # comparison (Same) can say focus is in the composer.
+        $uZero = @([CkUia]::FindByName($uRoot, 'Zero box'))
+        if ($uZero.Count -eq 1) { $uZero[0].SetFocus() }
+        Check 'Wait-ComposerFocus knows focus is IN the composer by identity, even when it has no size' (($uZero.Count -eq 1) -and ($uZero[0].Rect.Width -eq 0) -and (Wait-ComposerFocus $uZero[0] 1500))
+        $uBtnR = $uProbe[0].Rect
+        [void]([CkUia]::FromPoint([int]($uBtnR.X + 2), [int]($uBtnR.Y + 2)))
+        Check 'Touch asks for a window''s root without failing' ($(try { [CkUia]::Touch($uiaH); $true } catch { $false }))
+    } finally {
+        Stop-Process -Id $uiaHost.Id -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $uiaHostPs -Force -ErrorAction SilentlyContinue
+    }
+} else { Check 'CkUia was compiled for the UIA tests' $false }
 
 # --- Strips that fell out of the top-most band (1.11.5) ---
 # Measured 2026-11-03: the row strip kept WS_EX_TOPMOST yet sat at z 61 below Claude (z 45) and

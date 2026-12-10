@@ -28,7 +28,7 @@ param(
 # Requires Windows 10/11 built-in Windows PowerShell 5.1 (do not run under pwsh 7).
 
 $ErrorActionPreference = 'Stop'
-$CB_VERSION = '1.11.8'
+$CB_VERSION = '1.12.0'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -850,8 +850,236 @@ public class CkWin {
 }
 "@
 
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
+# UI Automation through Windows' own COM interface (IUIAutomation), not the .NET wrapper
+# (System.Windows.Automation). The wrapper leaks native memory on every query of the app's
+# accessibility tree: measured 2026-12-10, 1500 rounds of the panel's own query pattern grew the
+# process 71 -> 181 MB, linearly, even with a full GC each round - the panel reached 1.4 GB after a
+# day here and 1.5 GB in four hours on another PC. The same 1500 rounds through this interface
+# stayed flat at 66-68 MB. PowerShell only ever sees plain objects (UiaEl, UiaRect); every COM
+# object that does not leave this class is released as soon as it has been read.
+# The vtable order of each interface is the order in UIAutomationClient.h (Windows SDK
+# 10.0.19041); a slot that is never called is a placeholder (_sNN), and the slot number is noted
+# on each method that is.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace CkUiaCom {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
+
+    [ComImport, Guid("352ffba8-0973-437c-a61f-f64cafd81df9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUIAutomationCondition { }
+
+    [ComImport, Guid("b32a92b5-bc25-4078-9c08-d7ee95c48e03"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUIAutomationCacheRequest {
+        void AddProperty(int propertyId);                                                             // 3
+    }
+
+    [ComImport, Guid("14314595-b4bc-4055-95f2-58f2e42c9855"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUIAutomationElementArray {
+        int get_Length();                                                                             // 3
+        IUIAutomationElement GetElement(int index);                                                   // 4
+    }
+
+    [ComImport, Guid("a543cc6a-f4ae-494b-8239-c814481187a8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUIAutomationTextRange {
+        void _s03(); void _s04(); void _s05(); void _s06(); void _s07(); void _s08(); void _s09(); void _s10(); void _s11();
+        [return: MarshalAs(UnmanagedType.BStr)] string GetText(int maxLength);                        // 12
+    }
+
+    [ComImport, Guid("32eba289-3583-42c9-9c59-3b6d9a1e9b6a"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUIAutomationTextPattern {
+        void _s03(); void _s04(); void _s05(); void _s06();
+        IUIAutomationTextRange get_DocumentRange();                                                   // 7
+    }
+
+    [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUIAutomationElement {
+        void SetFocus();                                                                              // 3
+        void _s04();
+        IUIAutomationElement FindFirst(int scope, IUIAutomationCondition condition);                 // 5
+        IUIAutomationElementArray FindAll(int scope, IUIAutomationCondition condition);              // 6
+        void _s07();
+        IUIAutomationElementArray FindAllBuildCache(int scope, IUIAutomationCondition condition,
+                                                    IUIAutomationCacheRequest cacheRequest);         // 8
+        void _s09(); void _s10(); void _s11(); void _s12(); void _s13(); void _s14(); void _s15();
+        [return: MarshalAs(UnmanagedType.IUnknown)] object GetCurrentPattern(int patternId);         // 16
+        void _s17(); void _s18(); void _s19();
+        int get_CurrentProcessId();                                                                   // 20
+        int get_CurrentControlType();                                                                 // 21
+        void _s22(); void _s23(); void _s24(); void _s25(); void _s26(); void _s27(); void _s28();
+        void _s29(); void _s30(); void _s31(); void _s32(); void _s33(); void _s34(); void _s35();
+        void _s36(); void _s37(); void _s38(); void _s39(); void _s40(); void _s41(); void _s42();
+        RECT get_CurrentBoundingRectangle();                                                          // 43
+        void _s44(); void _s45(); void _s46(); void _s47(); void _s48(); void _s49(); void _s50();
+        void _s51(); void _s52(); void _s53(); void _s54();
+        [return: MarshalAs(UnmanagedType.BStr)] string get_CachedName();                              // 55
+        void _s56(); void _s57(); void _s58(); void _s59(); void _s60(); void _s61(); void _s62();
+        void _s63(); void _s64(); void _s65(); void _s66(); void _s67(); void _s68(); void _s69();
+        void _s70(); void _s71(); void _s72(); void _s73(); void _s74();
+        RECT get_CachedBoundingRectangle();                                                           // 75
+    }
+
+    [ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUIAutomationTreeWalker {
+        IUIAutomationElement GetParentElement(IUIAutomationElement element);                         // 3
+    }
+
+    [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IUIAutomation {
+        int CompareElements(IUIAutomationElement el1, IUIAutomationElement el2);                     // 3
+        void _s04(); void _s05();
+        IUIAutomationElement ElementFromHandle(IntPtr hwnd);                                          // 6
+        IUIAutomationElement ElementFromPoint(POINT pt);                                              // 7
+        IUIAutomationElement GetFocusedElement();                                                     // 8
+        void _s09(); void _s10(); void _s11(); void _s12(); void _s13(); void _s14(); void _s15();
+        IUIAutomationTreeWalker get_RawViewWalker();                                                  // 16
+        void _s17(); void _s18(); void _s19();
+        IUIAutomationCacheRequest CreateCacheRequest();                                               // 20
+        void _s21(); void _s22();
+        IUIAutomationCondition CreatePropertyCondition(int propertyId,
+                                                       [MarshalAs(UnmanagedType.Struct)] object value); // 23
+    }
+
+    [ComImport, Guid("ff48dba4-60ef-4201-aa87-54103eef594e")] public class CUIAutomation { }
+}
+
+// A rectangle in physical screen pixels, with the property names the panel already used on
+// System.Windows.Rect, so the geometry code reads the same.
+public sealed class UiaRect {
+    public double X { get; private set; }
+    public double Y { get; private set; }
+    public double Width { get; private set; }
+    public double Height { get; private set; }
+    internal UiaRect(CkUiaCom.RECT r) { X = r.Left; Y = r.Top; Width = r.Right - r.Left; Height = r.Bottom - r.Top; }
+}
+
+// One element. Name/Rect are what was read when it was found (cached for FindCached, live for
+// FindByName); the methods read the element again, now.
+public sealed class UiaEl {
+    internal readonly CkUiaCom.IUIAutomationElement E;
+    public string Name { get; internal set; }
+    public UiaRect Rect { get; internal set; }
+    public string ControlType { get; internal set; }   // "ControlType.Edit", as the panel's config checks expect
+    internal UiaEl(CkUiaCom.IUIAutomationElement e) { E = e; }
+    public UiaRect CurrentRect() { return new UiaRect(E.get_CurrentBoundingRectangle()); }
+    public int CurrentProcessId() { return E.get_CurrentProcessId(); }
+    public void SetFocus() { E.SetFocus(); }
+    // The parent in the raw view, or null at the top.
+    public UiaEl Parent() { var p = CkUia.Walker.GetParentElement(E); return p == null ? null : new UiaEl(p); }
+    // The element's text through its TextPattern, or null when it has none. Null means unknown,
+    // never empty.
+    public string ReadText() {
+        object o = null; CkUiaCom.IUIAutomationTextRange r = null;
+        try {
+            o = E.GetCurrentPattern(CkUia.TextPatternId);
+            var tp = o as CkUiaCom.IUIAutomationTextPattern;
+            if (tp == null) return null;
+            r = tp.get_DocumentRange();
+            return r == null ? null : r.GetText(-1);
+        } finally { CkUia.Release(r); CkUia.Release(o); }
+    }
+    // The first descendant that offers a TextPattern, or null.
+    public UiaEl FindFirstText() {
+        var c = CkUia.A.CreatePropertyCondition(CkUia.IsTextPatternAvailableProp, true);
+        try { var f = E.FindFirst(CkUia.Descendants, c); return f == null ? null : new UiaEl(f); }
+        finally { CkUia.Release(c); }
+    }
+}
+
+public static class CkUia {
+    internal const int Descendants = 4;
+    internal const int TextPatternId = 10014;
+    internal const int RectProp = 30001, ControlTypeProp = 30003, NameProp = 30005, IsTextPatternAvailableProp = 30040;
+    public const int Button = 50000, Edit = 50004, Group = 50026;
+    static CkUiaCom.IUIAutomation a;
+    static CkUiaCom.IUIAutomationTreeWalker walker;
+    internal static CkUiaCom.IUIAutomation A { get { if (a == null) a = (CkUiaCom.IUIAutomation)new CkUiaCom.CUIAutomation(); return a; } }
+    internal static CkUiaCom.IUIAutomationTreeWalker Walker { get { if (walker == null) walker = A.get_RawViewWalker(); return walker; } }
+    internal static void Release(object o) { if (o != null && Marshal.IsComObject(o)) { try { Marshal.ReleaseComObject(o); } catch { } } }
+
+    public static UiaEl FromHandle(IntPtr hwnd) { var e = A.ElementFromHandle(hwnd); return e == null ? null : new UiaEl(e); }
+    public static UiaEl FromPoint(int x, int y) { var e = A.ElementFromPoint(new CkUiaCom.POINT(x, y)); return e == null ? null : new UiaEl(e); }
+    public static UiaEl Focused() { var e = A.GetFocusedElement(); return e == null ? null : new UiaEl(e); }
+    public static bool Same(UiaEl x, UiaEl y) { return x != null && y != null && A.CompareElements(x.E, y.E) != 0; }
+    // Ask for a window's accessibility root and let it go at once: what turns Chromium's web
+    // accessibility tree on.
+    public static void Touch(IntPtr hwnd) { Release(A.ElementFromHandle(hwnd)); }
+
+    // An element can go away between the walk that found it and the read of its properties,
+    // which happens while Claude renders (a reply streaming in): the read then fails with
+    // UIA_E_ELEMENTNOTAVAILABLE. Measured live, 3 to 16 passes in 1000, each of which cost the
+    // panel its panes. .NET's wrapper left such an element out; so do FindByName and
+    // FindCached, and count it here.
+    public static int SkippedElements;
+    public static int InjectReadFailures;   // tests: fail this many element reads as if gone
+    internal static void ReadGuard() {
+        if (InjectReadFailures > 0) { InjectReadFailures--; throw new COMException("injected", unchecked((int)0x80040201)); }
+    }
+
+    // Every descendant with this exact Name, with its control type and rectangle read now. An
+    // element that disappears while being read is left out.
+    public static UiaEl[] FindByName(UiaEl root, string name) {
+        var list = new List<UiaEl>();
+        CkUiaCom.IUIAutomationCondition c = null; CkUiaCom.IUIAutomationElementArray arr = null;
+        try {
+            c = A.CreatePropertyCondition(NameProp, name);
+            arr = root.E.FindAll(Descendants, c);
+            int n = arr == null ? 0 : arr.get_Length();
+            for (int i = 0; i < n; i++) {
+                CkUiaCom.IUIAutomationElement e = null;
+                try {
+                    e = arr.GetElement(i);
+                    ReadGuard();
+                    var el = new UiaEl(e) { Name = name };
+                    el.ControlType = ControlTypeName(e.get_CurrentControlType());
+                    el.Rect = new UiaRect(e.get_CurrentBoundingRectangle());
+                    list.Add(el);
+                } catch (COMException) { Release(e); SkippedElements++; }
+            }
+        } finally { Release(arr); Release(c); }
+        return list.ToArray();
+    }
+
+    // Every descendant of one control type, with Name and rectangle fetched in the same
+    // cross-process batch (a cache request) instead of one round-trip each.
+    public static UiaEl[] FindCached(UiaEl root, int controlTypeId) {
+        var list = new List<UiaEl>();
+        CkUiaCom.IUIAutomationCacheRequest cr = null; CkUiaCom.IUIAutomationCondition c = null; CkUiaCom.IUIAutomationElementArray arr = null;
+        try {
+            cr = A.CreateCacheRequest(); cr.AddProperty(NameProp); cr.AddProperty(RectProp);
+            c = A.CreatePropertyCondition(ControlTypeProp, controlTypeId);
+            arr = root.E.FindAllBuildCache(Descendants, c, cr);
+            int n = arr == null ? 0 : arr.get_Length();
+            string type = ControlTypeName(controlTypeId);
+            for (int i = 0; i < n; i++) {
+                CkUiaCom.IUIAutomationElement e = null;
+                try {
+                    e = arr.GetElement(i);
+                    ReadGuard();
+                    list.Add(new UiaEl(e) { Name = e.get_CachedName(), Rect = new UiaRect(e.get_CachedBoundingRectangle()), ControlType = type });
+                } catch (COMException) { Release(e); SkippedElements++; }
+            }
+        } finally { Release(arr); Release(c); Release(cr); }
+        return list.ToArray();
+    }
+
+    // UIA_*ControlTypeId (UIAutomationClient.h) -> the programmatic names the panel's
+    // uiaComposerType setting is written in.
+    static readonly string[] types = {
+        "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem", "List", "Menu",
+        "MenuBar", "MenuItem", "ProgressBar", "RadioButton", "ScrollBar", "Slider", "Spinner", "StatusBar", "Tab", "TabItem",
+        "Text", "ToolBar", "ToolTip", "Tree", "TreeItem", "Custom", "Group", "Thumb", "DataGrid", "DataItem",
+        "Document", "SplitButton", "Window", "Pane", "Header", "HeaderItem", "Table", "TitleBar", "Separator", "SemanticZoom",
+        "AppBar" };
+    public static string ControlTypeName(int id) {
+        int i = id - 50000;
+        return (i >= 0 && i < types.Length) ? "ControlType." + types[i] : "ControlType." + id;
+    }
+}
+'@
 
 # WinEvent hooks: let Windows tell us when the Claude window is moved/resized, shown/
 # hidden, or (de)foregrounded, instead of polling those every tick. The callback only
@@ -2190,13 +2418,6 @@ $script:uiaLast = Get-Date '2000-01-01'
 $script:uiaInterval = 1500    # ms between UIA passes; backs off once geometry is stable
 $script:uiaStable = 0
 
-# One reusable UIA cache: FindAll/FindFirst under this request populate each element's
-# .Cached Name + BoundingRectangle in a single cross-process batch, instead of a round-trip
-# per .Current.* read (the FindAll over the app's a11y tree was the panel's biggest cost).
-$script:uiaCache = New-Object System.Windows.Automation.CacheRequest
-$script:uiaCache.Add([System.Windows.Automation.AutomationElement]::NameProperty)
-$script:uiaCache.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
-
 # How much room sits beside each composer, for the vertical side bars.
 #
 # The composer path knows composer rects but not pane rects, and in a grid the usable margin is
@@ -2280,27 +2501,26 @@ function Set-PaneSideRooms($panes, $wr) {
 }
 
 # Measure one chat pane: geometry, displayed chat title, bottom button row.
-# Must run inside an active $script:uiaCache scope (reads .Cached.*).
-function Measure-Pane($pane, $wr, $btnCond) {
-    $pr = $pane.Cached.BoundingRectangle
+function Measure-Pane($pane, $wr) {
+    $pr = $pane.Rect
     $paneBottom = $pr.Y + $pr.Height
     $info = @{
         OffL = [int]($pr.X - $wr.Left); OffT = [int]($pr.Y - $wr.Top); Width = [int]$pr.Width
         BottomOff = [int][Math]::Max(0, $wr.Bottom - $paneBottom)
         Title = $null; RowCenter = $null; LeftOff = $null
     }
-    $btns = $pane.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $btns = [CkUia]::FindCached($pane, [CkUia]::Button)
     # Chat title = leftmost named button in the pane's top strip
     $best = $null; $bestX = [double]::MaxValue
     foreach ($b in $btns) {
-        $br = $b.Cached.BoundingRectangle
-        if ($br.Y -ge $pr.Y -and $br.Y -lt ($pr.Y + (SW $script:zoneTop)) -and $br.X -lt $bestX -and $b.Cached.Name) { $best = $b; $bestX = $br.X }
+        $br = $b.Rect
+        if ($br.Y -ge $pr.Y -and $br.Y -lt ($pr.Y + (SW $script:zoneTop)) -and $br.X -lt $bestX -and $b.Name) { $best = $b; $bestX = $br.X }
     }
-    if ($best) { $info.Title = [string]$best.Cached.Name }
+    if ($best) { $info.Title = [string]$best.Name }
     # Bottom-left button cluster within THIS pane (grid panes have their own bottom bars)
     $sumY = 0.0; $n = 0; $rightEdge = $null
     foreach ($b in $btns) {
-        $br = $b.Cached.BoundingRectangle
+        $br = $b.Rect
         $cy = $br.Y + $br.Height / 2
         if ($cy -gt ($paneBottom - (SW $script:zoneBottom)) -and $cy -lt $paneBottom -and $br.X -ge $pr.X -and $br.X -lt ($pr.X + $pr.Width / 2)) {
             $sumY += $cy; $n++
@@ -2323,9 +2543,9 @@ function Enable-WebA11y {
     if ($script:target -eq [IntPtr]::Zero -or $script:a11yTarget -eq $script:target) { return }
     try {
         foreach ($rw in [CkChild]::RenderWidgets($script:target)) {
-            try { [void][System.Windows.Automation.AutomationElement]::FromHandle($rw) } catch {}
+            try { [CkUia]::Touch($rw) } catch {}
         }
-        [void][System.Windows.Automation.AutomationElement]::FromHandle($script:target)
+        [CkUia]::Touch($script:target)
         $script:a11yTarget = $script:target
     } catch {}
 }
@@ -2406,16 +2626,15 @@ function Get-RowCys($btnRects, $cBottom, $band, $boxL, $boxR, $slop, $floor, $ce
 function Test-ComposerOnTop($el, $x, $y) {
     if ($null -eq $el) { return $true }
     try {
-        $hit = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point([double]$x, [double]$y)))
+        $hit = [CkUia]::FromPoint([int]$x, [int]$y)
         if ($null -eq $hit) { return $true }
         # Only CLAUDE's own UI counts as covering it. Another app's window over the centre is left
         # to Test-PaneVisible, which probes each strip on its own: a strip that is still exposed
         # stays clickable (review round 2 of 1.11.4), and our own windows never count at all.
-        if ([uint32]$hit.Current.ProcessId -ne [uint32]$script:targetPid) { return $true }
-        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+        if ([uint32]$hit.CurrentProcessId() -ne [uint32]$script:targetPid) { return $true }
         for ($i = 0; $null -ne $hit -and $i -lt 12; $i++) {
-            if ([System.Windows.Automation.Automation]::Compare($hit, $el)) { return $true }
-            $hit = $walker.GetParent($hit)
+            if ([CkUia]::Same($hit, $el)) { return $true }
+            $hit = $hit.Parent()
         }
         return $false
     } catch { return $true }
@@ -2638,19 +2857,19 @@ function Get-Composers($root) {
         # strip vanished until the text was sent. Anything taller than most of the window is a
         # container rather than an input, so cap at 60% of the window height.
         $maxH = 700
-        try { $rb = $root.Current.BoundingRectangle; if ($rb.Height -gt 100) { $maxH = [int]($rb.Height * 0.6) } } catch {}
+        try { $rb = $root.CurrentRect(); if ($rb.Height -gt 100) { $maxH = [int]($rb.Height * 0.6) } } catch {}
         # Query on the NAME alone and filter the control type below, instead of AND-ing a
         # ControlType condition into the query itself. Two reasons. The type is now configurable,
         # and OrCondition needs at least two conditions - a single configured type could not build
         # one. And a query that names the type is a query that returns nothing the day the app
         # changes it, which is exactly the failure this is fixing.
-        $nameC = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $script:uiaComposerName)
-        $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $nameC)
+        # Each element comes back with its control type and rectangle already read, now.
+        $els = [CkUia]::FindByName($root, $script:uiaComposerName)
         $rejectedTypes = @()
         foreach ($e in $els) {
-            $ctPn = [string]$e.Current.ControlType.ProgrammaticName
+            $ctPn = [string]$e.ControlType
             if (-not (Test-ComposerTypeAllowed $ctPn $script:uiaComposerTypes)) { $rejectedTypes += ($ctPn -replace '^ControlType\.', ''); continue }
-            $b = $e.Current.BoundingRectangle
+            $b = $e.Rect
             # Height floor was 20. The Edit the app now exposes measured 34 here and 23 on a second
             # machine; at a lower monitor scale that 23 would fall under 20 and hide the strips
             # again, on someone else's desk, with the same silent symptom. Width >= 200 is the real
@@ -2683,21 +2902,15 @@ function Update-UiaInfo {
     try {
         if ($script:target -eq [IntPtr]::Zero) { throw 'no window' }
         Enable-WebA11y   # turn the web AXTree on (idempotent per window); this poll keeps it alive
-        $root = [System.Windows.Automation.AutomationElement]::FromHandle($script:target)
+        $root = [CkUia]::FromHandle($script:target)
         $wr = New-Object CkWin+RECT
         [void][CkWin]::GetWindowRect($script:target, [ref]$wr)
-        $grpType = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Group)
 
         # Two signatures: CONTENT (which buttons each strip shows) vs GEOMETRY (where they sit).
         # Only a content change rebuilds buttons; geometry changes just reposition (no flicker).
         $prevContentSig = "$($script:panes.Count)|" + (($script:panes | ForEach-Object { $_.Title }) -join '|')
         $prevGeoSig = ($script:panes | ForEach-Object { "$($_.OffL),$($_.OffT),$($_.Width),$($_.RowCenter)" }) -join '|'
 
-        $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
-
-        # Activate the property cache for every UIA query below (root, panes, buttons).
-        $cacheScope = $script:uiaCache.Activate()
-        try {
         # Strategy 0 (primary): the chat composers ("Prompt" groups) ARE the panes - one per
         # chat, in any split/grid layout. Their positions define where to dock each strip and
         # give us the exact element to focus when a button on that strip is clicked.
@@ -2715,19 +2928,19 @@ function Update-UiaInfo {
             # than inferred. Composer elements stop well short of their pane, and midpoints
             # between neighbouring composers are not an edge at all.
             $script:paneBounds = @()
-            foreach ($gp in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $grpType)) {
-                $gn = $gp.Cached.Name
+            foreach ($gp in [CkUia]::FindCached($root, [CkUia]::Group)) {
+                $gn = $gp.Name
                 if ($gn -and ($gn -match $script:uiaPaneMatch)) {
-                    $gr = $gp.Cached.BoundingRectangle
+                    $gr = $gp.Rect
                     if ($gr.Width -gt (SW 250)) { $script:paneBounds += , @{ X = $gr.X; W = $gr.Width; Y = $gr.Y; H = $gr.Height } }
                 }
             }
             # All buttons once (cached); per composer, find its control row (the Auto/+/mic bar
             # just below the input) so we dock the strip AFTER that left cluster, on that row -
             # exactly where it sat before, but per pane.
-            $allBtns = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+            $allBtns = [CkUia]::FindCached($root, [CkUia]::Button)
             $btnRects = @(foreach ($b in $allBtns) {
-                $bb = $b.Cached.BoundingRectangle
+                $bb = $b.Rect
                 @{ X = [double]$bb.X; Y = [double]$bb.Y; W = [double]$bb.Width; H = [double]$bb.Height }
             })
             foreach ($c in $composers) {
@@ -2740,7 +2953,7 @@ function Update-UiaInfo {
                 # Collect the control-row buttons just below this composer (its left half).
                 $rowBtns = @()
                 foreach ($b in $allBtns) {
-                    $bb = $b.Cached.BoundingRectangle
+                    $bb = $b.Rect
                     $bcy = $bb.Y + $bb.Height / 2
                     if ($bcy -gt $cBottom -and $bcy -lt ($cBottom + (SW 64)) -and $bb.X -ge $rowLo -and $bb.X -lt ($c.X + $c.W * 0.6)) {
                         $rowBtns += [pscustomobject]@{ X = [double]$bb.X; R = [double]($bb.X + $bb.Width); CY = $bcy }
@@ -2759,7 +2972,7 @@ function Update-UiaInfo {
                 # panes' rows sit at the same Y and would otherwise be swept up.
                 $rowL = $null; $rowEdges = @()
                 foreach ($b in $allBtns) {
-                    $bb = $b.Cached.BoundingRectangle
+                    $bb = $b.Rect
                     $bcy = $bb.Y + $bb.Height / 2
                     if ($bcy -gt $cBottom -and $bcy -lt ($cBottom + (SW 64)) -and
                         $bb.X -ge ($c.X - (SW 40)) -and ($bb.X + $bb.Width) -le ($c.X + $c.W + (SW 40))) {
@@ -2823,18 +3036,17 @@ function Update-UiaInfo {
             # Composers were there and vanished (modal/menu open): no panes -> every strip hides.
         } else {
             # Fallback (accessibility not yet built, or an unexpected layout): legacy pane groups.
-            $allGroups = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $grpType)
+            $allGroups = [CkUia]::FindCached($root, [CkUia]::Group)
             $found = @()
             foreach ($gp in $allGroups) {
-                $gn = $gp.Cached.Name
-                if ($gn -and ($gn -match $script:uiaPaneMatch) -and $gp.Cached.BoundingRectangle.Width -gt (SW 250)) { $found += $gp }
+                $gn = $gp.Name
+                if ($gn -and ($gn -match $script:uiaPaneMatch) -and $gp.Rect.Width -gt (SW 250)) { $found += $gp }
             }
             if ($found.Count -gt 0) {
-                foreach ($p in $found) { $newPanes += (Measure-Pane $p $wr $btnCond) }
+                foreach ($p in $found) { $newPanes += (Measure-Pane $p $wr) }
                 $newPanes = @($newPanes | Sort-Object @{ e = { [int]($_.OffT / 100) } }, @{ e = { $_.OffL } })
             }
         }
-        } finally { $cacheScope.Dispose() }
         Set-PaneSideRooms $newPanes $wr
         $script:panes = $newPanes
 
@@ -4256,16 +4468,14 @@ function Test-CanGuessFrom($sf) {
 function Get-ComposerText($el) {
     if (-not $el) { return $null }
     try {
-        $tp = $el.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
-        if ($tp) { return [string]$tp.DocumentRange.GetText(-1) }
+        $txt = $el.ReadText()
+        if ($null -ne $txt) { return [string]$txt }
     } catch {}
     try {
-        $cond = New-Object System.Windows.Automation.PropertyCondition(
-            [System.Windows.Automation.AutomationElement]::IsTextPatternAvailableProperty, $true)
-        $d = $el.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        $d = $el.FindFirstText()
         if ($d) {
-            $tp2 = $d.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
-            if ($tp2) { return [string]$tp2.DocumentRange.GetText(-1) }
+            $txt2 = $d.ReadText()
+            if ($null -ne $txt2) { return [string]$txt2 }
         }
     } catch {}
     return $null
@@ -4776,7 +4986,7 @@ function Test-ComposerDockedTo($c, $stripCenterX, $stripTopY, $stripHeight = 0) 
 function Focus-ChatInput($stripCenterX, $stripTopY, $stripHeight = 0) {
     try {
         if ($script:target -eq [IntPtr]::Zero) { return }
-        $root = [System.Windows.Automation.AutomationElement]::FromHandle($script:target)
+        $root = [CkUia]::FromHandle($script:target)
         # Each strip docks just below its pane's composer, so the composer whose bottom sits
         # just above the strip (and nearest in X) is this pane's input. Focus it directly.
         $best = $null; $bestScore = [double]::MaxValue
@@ -4814,7 +5024,7 @@ function Focus-ChatInput($stripCenterX, $stripTopY, $stripHeight = 0) {
 # re-check only ever observes.
 function Wait-ComposerFocus($composerEl, [int]$timeoutMs = 2500, [switch]$Reassert) {
     if (-not $composerEl) { return $false }
-    try { $cr = $composerEl.Current.BoundingRectangle } catch { return $false }
+    try { $cr = $composerEl.CurrentRect() } catch { return $false }
     $deadline = (Get-Date).AddMilliseconds($timeoutMs)
     # First re-ask is one interval in, not immediately: the caller has just asked once, and
     # asking twice in the same millisecond would only cost a UIA round-trip.
@@ -4828,10 +5038,10 @@ function Wait-ComposerFocus($composerEl, [int]$timeoutMs = 2500, [switch]$Reasse
             $nextAsk = (Get-Date).AddMilliseconds(300)
         }
         try {
-            $f = [System.Windows.Automation.AutomationElement]::FocusedElement
+            $f = [CkUia]::Focused()
             if ($f) {
-                if ([System.Windows.Automation.Automation]::Compare($f, $composerEl)) { return $true }
-                $fr = $f.Current.BoundingRectangle
+                if ([CkUia]::Same($f, $composerEl)) { return $true }
+                $fr = $f.CurrentRect()
                 if ($fr.Width -gt 0 -and $fr.Height -gt 0 -and
                     $fr.X -ge ($cr.X - 4) -and $fr.Y -ge ($cr.Y - 4) -and
                     ($fr.X + $fr.Width) -le ($cr.X + $cr.Width + 4) -and
@@ -5991,7 +6201,7 @@ $timer.add_Tick({
         foreach ($pn in $script:panes) {
             if (-not $pn.Composer -or $null -eq $pn.DockDX) { continue }
             try {
-                $cb = $pn.Composer.Current.BoundingRectangle
+                $cb = $pn.Composer.CurrentRect()
                 if ($cb.Width -gt 0 -and $cb.Height -gt 0) {
                     $pn.Cx = [int]$cb.X; $pn.Cy = [int]$cb.Y
                     $pn.Cw = [int]$cb.Width; $pn.Ch = [int]$cb.Height

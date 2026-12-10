@@ -243,8 +243,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-all.ps1
 Runs the engine tests (`node --test`, covering the shutdown logic against a throwaway
 `USERPROFILE` — nothing shuts down), the panel config-lifecycle tests (crafted `buttons.json`
 through `-SmokeTest`), and static parse checks. CI runs the same suite on `windows-latest` via
-GitHub Actions. There is no automated coverage of the live click/UIA/rendering paths (they need a
-real Claude window); `-SmokeTest` covers parse + normalize + control build.
+GitHub Actions. The panel's UI Automation layer is tested against a WPF window in a process of its
+own; there is no automated coverage of the live click/rendering paths against Claude itself (they
+need a real Claude window), and `-SmokeTest` covers parse + normalize + control build.
 
 ## Uninstall
 
